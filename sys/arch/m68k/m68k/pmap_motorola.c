@@ -2060,6 +2060,95 @@ pmap_prefer(vaddr_t foff, vaddr_t *vap)
  */
 
 /*
+ * pmap_stsize:
+ *
+ *	Return the size of a user segment table.  On the 68040/68060
+ *	MMU, the table holds MAXUL2SIZE level 2 descriptor blocks and
+ *	is M68K_STSIZE bytes.  On the 68020/68030 MMU, the table is a
+ *	single page.
+ */
+static inline vsize_t
+pmap_stsize(void)
+{
+#if defined(M68040) || defined(M68060)
+#if defined(M68020) || defined(M68030)
+	if (mmutype == MMU_68040)
+#endif
+		return M68K_STSIZE;
+#endif
+#if defined(M68020) || defined(M68030)
+	return PAGE_SIZE;
+#endif
+}
+
+/*
+ * pmap_alloc_stpage:
+ *
+ *	Allocate a user segment table as physically contiguous pages
+ *	and map it into the segment table map.  Physical contiguity is
+ *	required because pmap_ste2() computes the kernel address of a
+ *	level 2 entry from its physical offset from pm_stpa.
+ *
+ *	Returns the kernel virtual address of the zeroed table, or
+ *	NULL on failure.
+ */
+static vaddr_t
+pmap_alloc_stpage(bool can_fail)
+{
+	struct pglist plist;
+	struct vm_page *pg;
+	vaddr_t va, mva, eva;
+	vsize_t size;
+	int error;
+
+	size = pmap_stsize();
+	error = uvm_pglistalloc(size, 0, -1, size, 0, &plist, 1,
+	    can_fail ? 0 : 1);
+	if (error)
+		return 0;
+	va = uvm_km_alloc(st_map, size, size, UVM_KMF_VAONLY |
+	    (can_fail ? UVM_KMF_NOWAIT : 0));
+	if (va == 0) {
+		uvm_pglistfree(&plist);
+		return 0;
+	}
+	eva = va + size;
+	pg = TAILQ_FIRST(&plist);
+	for (mva = va; mva < eva; mva += PAGE_SIZE) {
+		pmap_kenter_pa(mva, VM_PAGE_TO_PHYS(pg),
+		    VM_PROT_READ | VM_PROT_WRITE, 0);
+		pg = TAILQ_NEXT(pg, pageq.queue);
+	}
+	memset((void *)va, 0, size);
+	return va;
+}
+
+/*
+ * pmap_free_stpage:
+ *
+ *	Free a user segment table allocated by pmap_alloc_stpage().
+ */
+static void
+pmap_free_stpage(vaddr_t va)
+{
+	struct pglist plist;
+	struct vm_page *pg;
+	paddr_t pa, mpa;
+	vsize_t size;
+
+	size = pmap_stsize();
+	(void) pmap_extract(pmap_kernel(), va, &pa);
+	pmap_kremove(va, size);
+	uvm_km_free(st_map, va, size, UVM_KMF_VAONLY);
+	TAILQ_INIT(&plist);
+	for (mpa = pa; mpa < pa + size; mpa += PAGE_SIZE) {
+		pg = PHYS_TO_VM_PAGE(mpa);
+		TAILQ_INSERT_TAIL(&plist, pg, pageq.queue);
+	}
+	uvm_pglistfree(&plist);
+}
+
+/*
  * pmap_remove_mapping:
  *
  *	Invalidate a single page denoted by pmap/va.
@@ -2323,16 +2412,16 @@ pmap_remove_mapping(pmap_t pmap, vaddr_t va, pt_entry_t *pte, int flags,
 			    ptpmap->pm_stab, ptpmap->pm_sref - 1));
 #ifdef DEBUG
 			if ((pmapdebug & PDB_PARANOIA) &&
-			    ptpmap->pm_stab !=
-			     (st_entry_t *)trunc_page((vaddr_t)ste))
+			    ((vaddr_t)ste < (vaddr_t)ptpmap->pm_stab ||
+			     (vaddr_t)ste >= (vaddr_t)ptpmap->pm_stab +
+				pmap_stsize()))
 				panic("remove: bogus ste");
 #endif
 			if (--(ptpmap->pm_sref) == 0) {
 				PMAP_DPRINTF(PDB_REMOVE|PDB_SEGTAB,
 				    ("remove: free stab %p\n",
 				    ptpmap->pm_stab));
-				uvm_km_free(st_map, (vaddr_t)ptpmap->pm_stab,
-				    M68K_STSIZE, UVM_KMF_WIRED);
+				pmap_free_stpage((vaddr_t)ptpmap->pm_stab);
 				ptpmap->pm_stab = Segtabzero;
 				ptpmap->pm_stpa = Segtabzeropa;
 #if defined(M68040) || defined(M68060)
@@ -2542,10 +2631,7 @@ pmap_enter_ptpage(pmap_t pmap, vaddr_t va, bool can_fail)
 	 * reference count drops to zero.
 	 */
 	if (pmap->pm_stab == Segtabzero) {
-		pmap->pm_stab = (st_entry_t *)
-		    uvm_km_alloc(st_map, M68K_STSIZE, 0,
-		    UVM_KMF_WIRED | UVM_KMF_ZERO |
-		    (can_fail ? UVM_KMF_NOWAIT : 0));
+		pmap->pm_stab = (st_entry_t *)pmap_alloc_stpage(can_fail);
 		if (pmap->pm_stab == NULL) {
 			pmap->pm_stab = Segtabzero;
 			return ENOMEM;
@@ -2558,9 +2644,14 @@ pmap_enter_ptpage(pmap_t pmap, vaddr_t va, bool can_fail)
 #endif
 		{
 			pt_entry_t	*pte;
+			vaddr_t		va2, eva2;
 
-			pte = pmap_pte(pmap_kernel(), pmap->pm_stab);
-			*pte = (*pte & ~PG_CMASK) | PG_CI;
+			eva2 = (vaddr_t)pmap->pm_stab + pmap_stsize();
+			for (va2 = (vaddr_t)pmap->pm_stab; va2 < eva2;
+			    va2 += PAGE_SIZE) {
+				pte = pmap_pte(pmap_kernel(), va2);
+				*pte = (*pte & ~PG_CMASK) | PG_CI;
+			}
 			pmap->pm_stfree = protostfree;
 		}
 #endif

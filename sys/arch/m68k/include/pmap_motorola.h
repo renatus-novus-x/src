@@ -176,19 +176,18 @@ struct pmap {
  * (block 31).  For convenience, the level 1 table is considered to be
  * block 0.
  *
- * MAX[KU]L2SIZE control how many pages of level 2 descriptors are allowed
- * for the kernel and users.
- * 16 or 8 implies only the initial "segment table" page is used,
- * i.e. it means PAGE_SIZE / (SG4_LEV1SIZE * sizeof(st_entry_t)).
- * WARNING: don't change MAXUL2SIZE unless you can allocate
- * physically contiguous pages for the ST in pmap_motorola.c!
+ * MAX[KU]L2SIZE control how many level 2 descriptor blocks are
+ * allowed for the kernel and for users.  One block covers 32MB
+ * (4KB pages) or 64MB (8KB pages) of address space, and pm_stfree
+ * is a u_int bitmap with one bit per block, so neither value can
+ * exceed 32.
+ *
+ * User segment tables are allocated as physically contiguous pages
+ * by pmap_alloc_stpage() in pmap_motorola.c, which is what allows
+ * MAXUL2SIZE to span more than the initial "segment table" page.
  */
 #define MAXKL2SIZE	32
-#if PAGE_SIZE == 8192	/* NBPG / (SG4_LEV1SIZE * sizeof(st_entry_t)) */
-#define MAXUL2SIZE	16
-#else
-#define MAXUL2SIZE	8
-#endif
+#define MAXUL2SIZE	32
 #define l2tobm(n)	(1U << (n))
 #define bmtol2(n)	(ffs(n) - 1)
 
